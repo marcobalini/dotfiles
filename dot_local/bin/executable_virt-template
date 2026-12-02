@@ -1,90 +1,207 @@
 #!/usr/bin/env bash
 
 # Exit immediately if any command fails
-set -e
+set -euo pipefail
 
-# Ensure script runs with root privileges
-if [ "$(id -u)" -ne 0 ]; then
-    exec sudo "$0" "$@"
-fi
+TEMPLATE_DIR="/opt/virt-templates"
+INDEX_FILE="$TEMPLATE_DIR/index"
 
 # --- USAGE ---
 usage() {
-    echo "Usage: $0 <name>"
-    echo ""
-    echo "  <name>   Template identifier in the form: <distro>-<version>-<arch>"
-    echo "           Example: debian-12-i386"
-    echo ""
-    echo "Supported distros and versions:"
-    echo "  debian-12-i386   (bookworm)"
-    echo "  debian-13-i386   (trixie)"
-    exit 1
+    local exit_code="${1:-1}"
+    cat <<EOF
+Usage: $(basename "$0") <name>
+
+  <name>   Template identifier in the form: <distro>-<version>-<arch>
+           Examples: debian-12-i386, rhel-9-x86_64
+
+Supported distros and versions:
+  Debian (network install via virt-install):
+    debian-12-i386    (bookworm)
+    debian-13-i386    (trixie)
+
+  Rocky Linux (network install via virt-install; index entry [rocky-<major>] for x86_64):
+    rocky-<major>-x86_64   (e.g. rocky-8-x86_64, rocky-9-x86_64, rocky-10-x86_64)
+    rocky-<major>-aarch64
+
+  RHEL (expects <name>.qcow2 in $TEMPLATE_DIR; index entry [rhel-<major>] for x86_64):
+    rhel-<major>-x86_64   (e.g. rhel-8-x86_64, rhel-9-x86_64, rhel-10-x86_64)
+    rhel-<major>-aarch64
+EOF
+    exit "$exit_code"
 }
 
-[ -z "$1" ] && usage
-[[ "$1" == "-h" || "$1" == "--help" ]] && usage
+[[ $# -eq 0 ]] && usage 1
+[[ "${1:-}" == "-h" || "${1:-}" == "--help" ]] && usage 0
+[[ $# -gt 1 ]] && { echo "ERROR: Unexpected extra argument '$2'." >&2; usage 1; }
 
 NAME="$1"
 
-# --- PARSE NAME ---
-# Expected format: <distro>-<version>-<arch>  (e.g. debian-12-i386)
-DISTRO=$(echo "$NAME" | cut -d- -f1)
-VERSION=$(echo "$NAME" | cut -d- -f2)
-DEB_ARCH=$(echo "$NAME" | cut -d- -f3)
-
-if [ -z "$DISTRO" ] || [ -z "$VERSION" ] || [ -z "$DEB_ARCH" ]; then
-    echo "ERROR: Could not parse name '$NAME'. Expected format: distro-version-arch"
-    usage
+# Parse <distro>-<version>-<arch>
+if [[ ! "$NAME" =~ ^([^-]+)-([^-]+)-([^-]+)$ ]]; then
+    echo "ERROR: Could not parse name '$NAME'. Expected format: <distro>-<version>-<arch>" >&2
+    usage 1
 fi
 
-# --- DISTRO VALIDATION ---
-if [ "$DISTRO" != "debian" ]; then
-    echo "ERROR: Only 'debian' is supported at this time."
-    exit 1
+DISTRO="${BASH_REMATCH[1]}"
+VERSION="${BASH_REMATCH[2]}"
+REQ_ARCH="${BASH_REMATCH[3]}"
+
+# --- ROOT ESCALATION ---
+if [[ "$(id -u)" -ne 0 ]]; then
+    exec sudo "$0" "$NAME"
 fi
 
-# --- VERSION → CODENAME MAPPING ---
-declare -A CODENAMES=(
+# --- DISTRO & ARCH RESOLUTION ---
+declare -A DEB_CODENAMES=(
     [12]="bookworm"
     [13]="trixie"
 )
-
-CODENAME="${CODENAMES[$VERSION]}"
-if [ -z "$CODENAME" ]; then
-    echo "ERROR: Unsupported Debian version '$VERSION'. Supported: ${!CODENAMES[*]}"
-    exit 1
-fi
-
-# --- ARCH MAPPING (distro naming → QEMU arch) ---
-declare -A ARCH_MAP=(
+declare -A DEB_ARCH_MAP=(
     [i386]="i686"
 )
+declare -A EL_ARCH_MAP=(
+    [x86_64]="x86_64"
+    [amd64]="x86_64"
+    [aarch64]="aarch64"
+    [arm64]="aarch64"
+)
 
-QEMU_ARCH="${ARCH_MAP[$DEB_ARCH]}"
-if [ -z "$QEMU_ARCH" ]; then
-    echo "ERROR: Unsupported architecture '$DEB_ARCH'. Supported: ${!ARCH_MAP[*]}"
-    exit 1
+resolve_el_common() {
+    local label="$1"
+    if [[ ! "$VERSION" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: $label version must be a major version number (e.g. 8, 9, 10), got '$VERSION'." >&2
+        exit 1
+    fi
+    QEMU_ARCH="${EL_ARCH_MAP[$REQ_ARCH]:-}"
+    if [[ -z "$QEMU_ARCH" ]]; then
+        echo "ERROR: Unsupported $label architecture '$REQ_ARCH'. Supported: ${!EL_ARCH_MAP[*]}" >&2
+        exit 1
+    fi
+    # Omit -x86_64 suffix in index so `fcvm -b <distro>-<N>` matches directly
+    if [[ "$QEMU_ARCH" == "x86_64" ]]; then
+        TEMPLATE_NAME="${DISTRO}-${VERSION}"
+    else
+        TEMPLATE_NAME="${DISTRO}-${VERSION}-${QEMU_ARCH}"
+    fi
+}
+
+DISK_FILE="${NAME}.qcow2"
+TARGET_DISK="$TEMPLATE_DIR/$DISK_FILE"
+
+case "$DISTRO" in
+    debian)
+        CODENAME="${DEB_CODENAMES[$VERSION]:-}"
+        if [[ -z "$CODENAME" ]]; then
+            echo "ERROR: Unsupported Debian version '$VERSION'. Supported: ${!DEB_CODENAMES[*]}" >&2
+            exit 1
+        fi
+        QEMU_ARCH="${DEB_ARCH_MAP[$REQ_ARCH]:-}"
+        if [[ -z "$QEMU_ARCH" ]]; then
+            echo "ERROR: Unsupported Debian architecture '$REQ_ARCH'. Supported: ${!DEB_ARCH_MAP[*]}" >&2
+            exit 1
+        fi
+        TEMPLATE_NAME="$NAME"
+        INSTALLER_URL="http://deb.debian.org/debian/dists/${CODENAME}/main/installer-${REQ_ARCH}/"
+        FRIENDLY_NAME="Debian ${VERSION} ${CODENAME^} (${REQ_ARCH})"
+        NOTES="Local custom ${REQ_ARCH} Debian template for automation script."
+        ;;
+    rocky)
+        resolve_el_common "Rocky Linux"
+        INSTALLER_URL="https://dl.rockylinux.org/pub/rocky/${VERSION}/BaseOS/${QEMU_ARCH}/os/"
+        APPSTREAM_URL="https://dl.rockylinux.org/pub/rocky/${VERSION}/AppStream/${QEMU_ARCH}/os/"
+        FRIENDLY_NAME="Rocky Linux ${VERSION} (${QEMU_ARCH})"
+        NOTES="Local custom ${QEMU_ARCH} Rocky Linux template for automation script."
+        ;;
+    rhel)
+        resolve_el_common "RHEL"
+        if [[ ! -f "$TARGET_DISK" ]]; then
+            echo "ERROR: Expected RHEL image not found: $TARGET_DISK" >&2
+            exit 1
+        fi
+        FRIENDLY_NAME="Red Hat Enterprise Linux ${VERSION} (${QEMU_ARCH})"
+        NOTES="Local custom ${QEMU_ARCH} RHEL template for automation script."
+        ;;
+    *)
+        echo "ERROR: Unsupported distro '$DISTRO'. Supported: debian, rocky, rhel" >&2
+        exit 1
+        ;;
+esac
+
+# --- DEPENDENCY CHECK ---
+for cmd in virt-sysprep qemu-img sha256sum; do
+    if ! command -v "$cmd" &>/dev/null; then
+        echo "ERROR: Required command '$cmd' not found." >&2
+        exit 1
+    fi
+done
+if [[ "$DISTRO" == "debian" || "$DISTRO" == "rocky" ]]; then
+    for cmd in virt-install virsh; do
+        if ! command -v "$cmd" &>/dev/null; then
+            echo "ERROR: Required command '$cmd' not found." >&2
+            exit 1
+        fi
+    done
 fi
 
-# --- DERIVED VALUES ---
-DISK_FILE="$NAME.qcow2"
-TEMPLATE_DIR="/opt/virt-templates"
-INDEX_FILE="$TEMPLATE_DIR/index"
-INSTALLER_URL="http://deb.debian.org/debian/dists/${CODENAME}/main/installer-${DEB_ARCH}/"
-FRIENDLY_NAME="Debian ${VERSION} ${CODENAME^} (${DEB_ARCH})"
-
-echo "--- Template: $NAME ---"
+echo "--- Template: $TEMPLATE_NAME (image: $DISK_FILE) ---"
 echo "    Distro:    $DISTRO"
-echo "    Version:   $VERSION ($CODENAME)"
-echo "    Arch:      $DEB_ARCH (QEMU: $QEMU_ARCH)"
-echo "    Installer: $INSTALLER_URL"
+case "$DISTRO" in
+    debian)
+        echo "    Version:   $VERSION ($CODENAME)"
+        echo "    Arch:      $REQ_ARCH (QEMU: $QEMU_ARCH)"
+        echo "    Installer: $INSTALLER_URL"
+        ;;
+    rocky)
+        echo "    Version:   $VERSION"
+        echo "    Arch:      $QEMU_ARCH"
+        echo "    Installer: $INSTALLER_URL"
+        ;;
+    rhel)
+        echo "    Version:   $VERSION"
+        echo "    Arch:      $QEMU_ARCH"
+        echo "    Disk:      $TARGET_DISK"
+        ;;
+esac
 echo ""
 
-# --- GENERATE PRESEED ---
-PRESEED_FILE=$(mktemp /tmp/preseed.XXXXXX.cfg)
-trap 'rm -f "$PRESEED_FILE"' EXIT
+# --- BUILD / PREPARE IMAGE ---
+WORK_DIR=""
+trap '[[ -n "${WORK_DIR:-}" ]] && rm -rf -- "$WORK_DIR"' EXIT
 
-cat > "$PRESEED_FILE" <<'PRESEED'
+finalize_virt_install() {
+    local work_disk="$1"
+    shift
+
+    # Clean up previous temporary domain if left behind
+    virsh undefine "$NAME" --remove-all-storage --nvram 2>/dev/null || virsh undefine "$NAME" --remove-all-storage 2>/dev/null || true
+
+    echo "--- Starting non-interactive OS installation ---"
+    virt-install "$@"
+
+    echo "--- Cleaning and prepping image with virt-sysprep ---"
+    LIBGUESTFS_BACKEND=direct virt-sysprep -a "$work_disk"
+
+    # Clean up the temporary libvirt XML definition
+    virsh undefine "$NAME" --nvram 2>/dev/null || virsh undefine "$NAME"
+
+    echo "--- Moving template to local repository ---"
+    mkdir -p "$TEMPLATE_DIR"
+    mv "$work_disk" "$TARGET_DISK"
+}
+
+create_work_dir() {
+    WORK_DIR=$(mktemp -d /var/tmp/virt-template.XXXXXX)
+    chmod 0755 "$WORK_DIR"
+}
+
+build_debian_image() {
+    create_work_dir
+
+    local work_disk="$WORK_DIR/$DISK_FILE"
+    local preseed_file="$WORK_DIR/preseed.cfg"
+
+    cat > "$preseed_file" <<'PRESEED'
 d-i debian-installer/locale string en_US
 d-i keyboard-configuration/xkb-keymap select us
 
@@ -120,75 +237,137 @@ d-i grub-installer/bootdev string default
 d-i finish-install/reboot_in_progress note
 PRESEED
 
-# --- CLEAN UP PREVIOUS ATTEMPT ---
-[ -f "$DISK_FILE" ] && rm -f "$DISK_FILE"
-virsh undefine "$NAME" --remove-all-storage 2>/dev/null || true
+    finalize_virt_install "$work_disk" \
+        --name "$NAME" \
+        --ram 1024 \
+        --vcpus 1 \
+        --arch "$QEMU_ARCH" \
+        --disk "path=$work_disk,size=10,format=qcow2" \
+        --location "$INSTALLER_URL" \
+        --initrd-inject="$preseed_file" \
+        --extra-args="auto=true priority=critical file=/$(basename "$preseed_file") console=ttyS0" \
+        --nographics \
+        --noreboot
+}
 
-# --- OS INSTALLATION ---
-echo "--- Starting non-interactive OS installation ---"
-virt-install \
-  --name "$NAME" \
-  --ram 1024 \
-  --vcpus 1 \
-  --arch "$QEMU_ARCH" \
-  --disk path="$DISK_FILE",size=10,format=qcow2 \
-  --location "$INSTALLER_URL" \
-  --initrd-inject="$PRESEED_FILE" \
-  --extra-args="auto=true priority=critical file=/$(basename "$PRESEED_FILE") console=ttyS0" \
-  --nographics \
-  --noreboot
+build_rocky_image() {
+    create_work_dir
 
-# --- SYSPREP ---
-echo "--- Cleaning and prepping image with virt-sysprep ---"
-LIBGUESTFS_BACKEND=direct virt-sysprep -a "$DISK_FILE"
+    local work_disk="$WORK_DIR/$DISK_FILE"
+    local ks_file="$WORK_DIR/ks.cfg"
 
-# Clean up the temporary libvirt XML definition
-virsh undefine "$NAME"
+    cat > "$ks_file" <<KICKSTART
+text
+url --url=$INSTALLER_URL
+repo --name=AppStream --baseurl=$APPSTREAM_URL
 
-# --- MOVE TO TEMPLATE REPOSITORY ---
-echo "--- Moving template to local repository ---"
-sudo mkdir -p "$TEMPLATE_DIR"
-sudo mv "$DISK_FILE" "$TEMPLATE_DIR/"
+lang en_US.UTF-8
+keyboard --xlayouts=us
+network --bootproto=dhcp --device=link --activate
+
+rootpw --plaintext YourSecurePassword
+timezone UTC --utc
+
+zerombr
+clearpart --all --initlabel
+autopart --type=plain --nohome
+bootloader --append="console=ttyS0"
+
+selinux --enforcing
+firewall --enabled --service=ssh
+
+%packages
+@^minimal-environment
+openssh-server
+sudo
+curl
+%end
+
+reboot
+KICKSTART
+
+    local -a cpu_args=()
+    if [[ "$(uname -m)" == "$QEMU_ARCH" ]]; then
+        cpu_args=(--cpu host-passthrough)
+    fi
+
+    finalize_virt_install "$work_disk" \
+        --name "$NAME" \
+        --ram 4096 \
+        --vcpus 2 \
+        --arch "$QEMU_ARCH" \
+        --os-variant "detect=on,require=off" \
+        "${cpu_args[@]}" \
+        --disk "path=$work_disk,size=10,format=qcow2" \
+        --location "$INSTALLER_URL" \
+        --initrd-inject="$ks_file" \
+        --extra-args="inst.ks=file:/$(basename "$ks_file") console=ttyS0" \
+        --nographics \
+        --noreboot
+}
+
+prepare_rhel_image() {
+    echo "--- Disabling cloud-init and prepping image with virt-sysprep ---"
+    LIBGUESTFS_BACKEND=direct virt-sysprep \
+        -a "$TARGET_DISK" \
+        --mkdir /etc/cloud \
+        --touch /etc/cloud/cloud-init.disabled \
+        --selinux-relabel
+}
+
+case "$DISTRO" in
+    debian) build_debian_image ;;
+    rocky)  build_rocky_image ;;
+    rhel)   prepare_rhel_image ;;
+esac
+
+chmod 0644 "$TARGET_DISK"
 
 # --- CALCULATE HASHES AND SIZES ---
 echo "--- Calculating hashes and sizes ---"
-HASH=$(sha256sum "$TEMPLATE_DIR/$DISK_FILE" | awk '{print $1}')
-RAW_SIZE=$(qemu-img info "$TEMPLATE_DIR/$DISK_FILE" | grep "virtual size" | grep -oP '\(\K\d+')
+HASH=$(sha256sum "$TARGET_DISK" | awk '{print $1}')
+RAW_SIZE=$(qemu-img info "$TARGET_DISK" | grep "virtual size" | grep -oP '\(\K\d+')
+if [[ -z "$RAW_SIZE" ]]; then
+    echo "ERROR: Could not determine virtual size of $TARGET_DISK." >&2
+    exit 1
+fi
 # Subtract 50MB safety buffer to outsmart virt-builder's rounding gate
 SIZE=$((RAW_SIZE - 52428800))
 
 # --- UPDATE INDEX (append or replace) ---
 echo "--- Updating template index ---"
-
-# Build the new entry
-NEW_ENTRY="[$NAME]
+NEW_ENTRY="[$TEMPLATE_NAME]
 name=$FRIENDLY_NAME
 arch=$QEMU_ARCH
 file=$DISK_FILE
 checksum[sha256]=$HASH
 format=qcow2
 size=$SIZE
-notes=Local custom ${DEB_ARCH} Debian template for automation script."
+notes=$NOTES"
 
-if [ -f "$INDEX_FILE" ]; then
-    # Remove existing entry for this name (block from [name] to next [ or EOF)
-    CLEANED=$(awk -v name="[$NAME]" '
+if [[ -f "$INDEX_FILE" ]]; then
+    CLEANED=$(awk -v name="[$TEMPLATE_NAME]" '
         BEGIN { skip=0 }
         /^\[/ { skip = ($0 == name) ? 1 : 0 }
-        !skip { print }
+        !skip { lines[++n] = $0 }
+        END {
+            while (n > 0 && lines[n] ~ /^[[:space:]]*$/) n--
+            start = 1
+            while (start <= n && lines[start] ~ /^[[:space:]]*$/) start++
+            for (i = start; i <= n; i++) print lines[i]
+        }
     ' "$INDEX_FILE")
-    # Write cleaned content + new entry (strip trailing blank lines, add one separator)
-    echo "$CLEANED" | sed -e '/^$/{ :a; N; /^\n*$/ba; }' | sudo tee "$INDEX_FILE" > /dev/null
-    # Ensure a blank line separator if file is not empty
-    if [ -s "$INDEX_FILE" ]; then
-        echo "" | sudo tee -a "$INDEX_FILE" > /dev/null
+>    if [[ -n "$CLEANED" ]]; then
+        printf '%s\n\n%s\n' "$CLEANED" "$NEW_ENTRY" > "$INDEX_FILE"
+    else
+        printf '%s\n' "$NEW_ENTRY" > "$INDEX_FILE"
     fi
-    echo "$NEW_ENTRY" | sudo tee -a "$INDEX_FILE" > /dev/null
 else
-    echo "$NEW_ENTRY" | sudo tee "$INDEX_FILE" > /dev/null
+    printf '%s\n' "$NEW_ENTRY" > "$INDEX_FILE"
 fi
+chmod 0644 "$INDEX_FILE"
 
 echo ""
-echo "--- Done! Template '$NAME' is ready for virt-builder ---"
+echo "--- Done! Template '$TEMPLATE_NAME' is ready for virt-builder ---"
 echo "    Index: $INDEX_FILE"
-echo "    Disk:  $TEMPLATE_DIR/$DISK_FILE"
+echo "    Disk:  $TARGET_DISK"

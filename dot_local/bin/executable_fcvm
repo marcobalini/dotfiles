@@ -260,13 +260,16 @@ if [ "$BACKEND" = "libvirt" ]; then
     elif [[ "$DISTRO" == "almalinux-"* ]]; then
         OS_VARIANT="${DISTRO//-/}"
         OS_VARIANT="${OS_VARIANT%%.*}"
+    elif [[ "$DISTRO" == "rocky-"* ]]; then
+        OS_VARIANT="$(echo "$DISTRO" | grep -oP 'rocky-\d+' | tr -d '-')"
+        [ -z "$OS_VARIANT" ] && OS_VARIANT="rocky-unknown"
     else
         OS_VARIANT="detect=on,require=off"
     fi
 fi
 
 # --- PACKAGE TYPE DETECTION ---
-if [[ "$DISTRO" == *"fedora"* ]] || [[ "$DISTRO" == *"centos"* ]] || [[ "$DISTRO" == *"rhel"* ]] || [[ "$DISTRO" == *"alma"* ]]; then
+if [[ "$DISTRO" == *"fedora"* ]] || [[ "$DISTRO" == *"centos"* ]] || [[ "$DISTRO" == *"rhel"* ]] || [[ "$DISTRO" == *"alma"* ]] || [[ "$DISTRO" == *"rocky"* ]]; then
     PKG_EXT="rpm"
     if [[ "$DISTRO" == *"centos-7"* ]] || [[ "$DISTRO" == *"rhel-7"* ]] || [[ "$DISTRO" == *"centos-6"* ]] || [[ "$DISTRO" == *"rhel-6"* ]]; then
         PKG_MANAGER="yum"
@@ -826,10 +829,44 @@ elif [ "$BUILD_VM" = true ]; then
             fi
         fi
 
+        PKG_INSTALL_ARGS=()
+        if [[ "$DISTRO" == "rhel-"* ]]; then
+            PKG_INSTALL_ARGS+=( "--run-command" '
+                missing=""
+                for p in qemu-guest-agent openssh-server tree vim sudo; do
+                    if ! rpm -q "$p" >/dev/null 2>&1 && ! rpm -q --whatprovides "$p" >/dev/null 2>&1; then
+                        missing="$missing $p"
+                    fi
+                done
+                if [ -z "$missing" ]; then
+                    echo "All required packages already installed."
+                else
+                    pm=$(command -v dnf || command -v yum || true)
+                    has_os_repo=false
+                    for rf in /etc/yum.repos.d/*.repo /etc/yum/repos.d/*.repo /etc/distro.repos.d/*.repo; do
+                        [ -f "$rf" ] || continue
+                        [ "$(basename "$rf")" = "faircom.repo" ] && continue
+                        if grep -qE "^[[:space:]]*enabled[[:space:]]*=[[:space:]]*1" "$rf" 2>/dev/null; then
+                            has_os_repo=true
+                            break
+                        fi
+                    done
+                    if [ "$has_os_repo" = true ] && [ -n "$pm" ]; then
+                        "$pm" install -y $missing || echo "WARNING: Failed to install missing packages:$missing"
+                    else
+                        echo "WARNING: No RHEL OS repositories enabled; skipping install of missing packages:$missing"
+                    fi
+                fi
+            ' )
+            PKG_INSTALL_ARGS+=( "--run-command" 'if systemctl list-unit-files qemu-guest-agent.service --no-legend 2>/dev/null | grep -q qemu-guest-agent; then systemctl enable qemu-guest-agent; else echo "WARNING: qemu-guest-agent.service not found; skipping enable."; fi' )
+        else
+            PKG_INSTALL_ARGS+=( "--install" "qemu-guest-agent,openssh-server,tree,vim,sudo" )
+            PKG_INSTALL_ARGS+=( "--run-command" "systemctl enable qemu-guest-agent" )
+        fi
+
         sudo virt-builder "$BUILD_IMAGE" \
             "${BUILDER_ARGS[@]}" \
-            --install qemu-guest-agent,openssh-server,tree,vim,sudo \
-            --run-command "systemctl enable qemu-guest-agent" \
+            "${PKG_INSTALL_ARGS[@]}" \
             --run-command "systemctl enable ssh || systemctl enable sshd" \
             --run-command "ssh-keygen -A" \
             --root-password password:"$DUAL_PASS" \

@@ -357,7 +357,7 @@ if [[ -f "$INDEX_FILE" ]]; then
             for (i = start; i <= n; i++) print lines[i]
         }
     ' "$INDEX_FILE")
->    if [[ -n "$CLEANED" ]]; then
+    if [[ -n "$CLEANED" ]]; then
         printf '%s\n\n%s\n' "$CLEANED" "$NEW_ENTRY" > "$INDEX_FILE"
     else
         printf '%s\n' "$NEW_ENTRY" > "$INDEX_FILE"

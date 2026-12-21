@@ -115,19 +115,29 @@ def ensure_conan_default_profile(default_base):
         profile_path = Path.home() / ".conan2" / "profiles" / "default"
         profile_path.parent.mkdir(parents=True, exist_ok=True)
         if sys.platform == "win32":
-            os_name, arch_name = "windows", "64bit"
             compiler_name = get_windows_vs_profile()
+            base_dir_str = str(default_base).replace("\\", "\\\\")
+            profile_text = (
+                '{% set is_32bit = root_profile_name is string and root_profile_name.endswith("-32") and context != "build" %}\n'
+                '{% set arch_dir = "32bit" if is_32bit else "64bit" %}\n'
+                f'{{% set base_dir = "{base_dir_str}" %}}\n'
+                '{% set target_profile = base_dir + "\\\\conan-profiles\\\\profiles\\\\os\\\\windows\\\\" + arch_dir + '
+                f'"\\\\{compiler_name}\\\\Debug" %}}\n'
+                '\ninclude({{ target_profile }})\n'
+            )
         elif sys.platform == "darwin":
-            os_name, arch_name = "macos", "osx14_00_arm64"
-            compiler_name = None
+            include_path = default_base / "conan-profiles" / "profiles" / "os" / "macos" / "osx14_00_arm64" / "Debug"
+            profile_text = f"include({include_path})\n"
         else:
-            os_name, arch_name = "linux", "64bit"
-            compiler_name = None
-        include_path = default_base / "conan-profiles" / "profiles" / "os" / os_name / arch_name
-        if compiler_name:
-            include_path /= compiler_name
-        include_path /= "Debug"
-        profile_path.write_text(f"include({include_path})\n")
+            base_dir_str = str(default_base)
+            profile_text = (
+                '{% set is_32bit = root_profile_name is string and root_profile_name.endswith("-32") and context != "build" %}\n'
+                '{% set arch_dir = "32bit" if is_32bit else "64bit" %}\n'
+                f'{{% set base_dir = "{base_dir_str}" %}}\n'
+                '{% set target_profile = base_dir + "/conan-profiles/profiles/os/linux/" + arch_dir + "/Debug" %}\n'
+                '\ninclude({{ target_profile }})\n'
+            )
+        profile_path.write_text(profile_text)
         print(f"INFO: created default Conan profile: {profile_path}", flush=True)
 
 
@@ -439,6 +449,8 @@ def get_conan_opts(name, profile, args, base):
         "-c", f"user.fc:build_dir={effective_build_dir}",
         "-c", f"user.fc:install_dir={effective_install_dir}",
     ]
+    if args.bit32:
+        opts = ["-pr:a=default-32"] + opts
 
     if name == "kernel":
         opts.extend([
@@ -490,8 +502,8 @@ def main():
     check_cmake()
     import argparse
     usage_text = (
-        "%(prog)s [-b BASE_DIR] [--no-sync] [--no-build] [--msbuild] [--profile] PROFILE\n"
-        "       %(prog)s [-b BASE_DIR] [--no-sync] [--no-build] [--msbuild] -p PRODUCT [--oem OEM]\n"
+        "%(prog)s [-b BASE_DIR] [--32] [--no-sync] [--no-build] [--msbuild] [--profile] PROFILE\n"
+        "       %(prog)s [-b BASE_DIR] [--32] [--no-sync] [--no-build] [--msbuild] -p PRODUCT [--oem OEM]\n"
         "              [--unicode {0,1,2}] [--icu {42,78}] [--build-type BUILD_TYPE]\n"
         "              [--build-dir BUILD_DIR] [--install-dir INSTALL_DIR]"
     )
@@ -507,6 +519,7 @@ def main():
     general_group.add_argument("--no-sync", "--skip-sync", action="store_true", help="Skip syncing (git clone/pull) repositories.")
     general_group.add_argument("--no-build", "--skip-build", action="store_true", help="Skip running conan build (full compilation) after configure.")
     general_group.add_argument("--msbuild", action="store_true", help="Run msbuild on the generated solution after configure (Windows only).")
+    general_group.add_argument("--32", dest="bit32", action="store_true", help="Build 32-bit target (uses '<profile>-32' or 'default-32'; host profile uses 32bit, build profile stays 64bit).")
 
     profile_group = parser.add_argument_group("Profile mode")
     profile_group.add_argument("profile_name", nargs="?", default=None, metavar="PROFILE",
@@ -556,6 +569,9 @@ def main():
             parser.error(f"--profile/-pr cannot be used together with direct build options: {opt_names}")
 
     profile = args.profile
+
+    if args.bit32 and profile is not None and not profile.endswith("-32"):
+        profile = f"{profile}-32"
 
     base = args.base_dir.expanduser().resolve()
     ensure_conan_default_profile(base)

@@ -1,0 +1,12 @@
+include(default)
+{% from "default" import base_dir with context %}
+
+[options]
+faircom_kernel/*:oem=edge
+faircom_kernel/*:product_type=edge
+faircom_kernel/*:unicode=2
+faircom_kernel/*:icu_version=78
+
+[conf]
+user.fc:build_dir={{ base_dir }}/out/edge/build
+user.fc:install_dir={{ base_dir }}/out/edge/install

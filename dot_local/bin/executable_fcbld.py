@@ -104,16 +104,27 @@ def get_windows_vs_profile(path_value=None):
     return "vs2022"
 
 
-def ensure_conan_default_profile(default_base):
-    """Create the default Conan profile if it doesn't exist yet."""
+def conan_profile_exists(name):
+    """Return True if the named Conan profile exists."""
     result = subprocess.run(
-        ["conan", "profile", "path", "default"],
+        ["conan", "profile", "path", name],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    if result.returncode != 0:
-        profile_path = Path.home() / ".conan2" / "profiles" / "default"
+    return result.returncode == 0
+
+
+def create_conan_default_profile(default_base):
+    """Create the default and default-32 Conan profiles if they don't exist yet."""
+    profiles_dir = Path.home() / ".conan2" / "profiles"
+
+    def write_profile(name, content):
+        profile_path = profiles_dir / name
         profile_path.parent.mkdir(parents=True, exist_ok=True)
+        profile_path.write_text(content)
+        print(f"INFO: created Conan profile: {profile_path}", flush=True)
+
+    if not conan_profile_exists("default"):
         if sys.platform == "win32":
             compiler_name = get_windows_vs_profile()
             base_dir_str = str(default_base).replace("\\", "\\\\")
@@ -137,8 +148,10 @@ def ensure_conan_default_profile(default_base):
                 '{% set target_profile = base_dir + "/conan-profiles/profiles/os/linux/" + arch_dir + "/Debug" %}\n'
                 '\ninclude({{ target_profile }})\n'
             )
-        profile_path.write_text(profile_text)
-        print(f"INFO: created default Conan profile: {profile_path}", flush=True)
+        write_profile("default", profile_text)
+
+    if sys.platform != "darwin" and not conan_profile_exists("default-32"):
+        write_profile("default-32", "include(default)\n")
 
 
 def setup_environment(base):
@@ -574,7 +587,7 @@ def main():
         profile = f"{profile}-32"
 
     base = args.base_dir.expanduser().resolve()
-    ensure_conan_default_profile(base)
+    create_conan_default_profile(base)
     setup_environment(base)
 
     if not args.no_sync:

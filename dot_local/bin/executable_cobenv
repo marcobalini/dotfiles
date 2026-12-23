@@ -9,7 +9,7 @@ _cobenv_usage() {
   echo "Usage: source $(basename "${BASH_SOURCE[0]}") <acu|gnu|is|mf>"
   echo "  acu          Use the newest ACUCOBOL-GT installation under /opt/AcuGT*."
   echo "  gnu          Use the system-wide GnuCOBOL installation (cobc/cobcrun)."
-  echo "  is           Use the newest Veryant isCOBOL SDK under /opt/veryant/isCOBOL_SDK*."
+  echo "  is           Use the newest Veryant isCOBOL SDK under /opt/veryant/isCOBOL_SDK* (or C:\\Veryant\\isCOBOL_SDK* on Windows)."
   echo "  mf           Use Rocket Visual COBOL under /opt/rocketsoftware/VisualCOBOL."
   echo "  No argument  Clear the COBOL environment and remove ccc/run functions."
 }
@@ -46,15 +46,22 @@ _cobenv_clear() {
   unset -f ccc run 2>/dev/null
 }
 
+_cobenv_cleanup() {
+  unset _cobenv_is_win _cobenv_is_base _cobenv_candidates _cobenv_candidate
+  unset _cobenv_dir _cobenv_javac _cobenv_jdk_root _cobenv_jdk_candidate
+  unset _cobenv_cobc _cobenv_cobcrun
+  unset -f _cobenv_usage _cobenv_clear _cobenv_path_remove _cobenv_cleanup
+}
+
 if [[ "$1" == "--help" || "$1" == "-h" ]]; then
   _cobenv_usage
-  unset -f _cobenv_usage _cobenv_clear _cobenv_path_remove
+  _cobenv_cleanup
   return 0
 fi
 
 if [[ -z "$1" ]]; then
   _cobenv_clear
-  unset -f _cobenv_usage _cobenv_clear _cobenv_path_remove
+  _cobenv_cleanup
   echo "COBOL environment and ccc/run functions have been unset."
   return 0
 fi
@@ -65,9 +72,14 @@ case "$1" in
   *)
     echo "Error: Unknown COBOL runtime '$1'. Expected 'acu', 'gnu', 'is', or 'mf'." >&2
     _cobenv_usage >&2
-    unset -f _cobenv_usage _cobenv_clear _cobenv_path_remove
+    _cobenv_cleanup
     return 1
     ;;
+esac
+
+_cobenv_is_win=0
+case "$(uname -s 2>/dev/null)" in
+  MINGW*|MSYS*|CYGWIN*) _cobenv_is_win=1 ;;
 esac
 
 if [[ -n "${_cobenv_runtime:-}" ]]; then
@@ -85,8 +97,7 @@ case "$1" in
     done
     if [[ -z "$_cobenv_dir" ]]; then
       echo "Error: No ACUCOBOL-GT installation found under /opt/AcuGT*." >&2
-      unset _cobenv_candidates _cobenv_candidate _cobenv_dir
-      unset -f _cobenv_usage _cobenv_clear _cobenv_path_remove
+      _cobenv_cleanup
       return 1
     fi
 
@@ -119,7 +130,11 @@ case "$1" in
     }
     ;;
   is)
-    mapfile -t _cobenv_candidates < <(printf '%s\n' /opt/veryant/isCOBOL_SDK* | sort -V)
+    _cobenv_is_base="/opt/veryant"
+    if [[ ! -d "$_cobenv_is_base" ]] && (( _cobenv_is_win )); then
+      _cobenv_is_base="$(cygpath -u 'C:\Veryant' 2>/dev/null || echo '/c/Veryant')"
+    fi
+    mapfile -t _cobenv_candidates < <(printf '%s\n' "$_cobenv_is_base"/isCOBOL_SDK* | sort -V)
     _cobenv_dir=""
     for _cobenv_candidate in "${_cobenv_candidates[@]}"; do
       if [[ -x "$_cobenv_candidate/bin/iscc" && -x "$_cobenv_candidate/bin/iscrun" ]]; then
@@ -127,9 +142,8 @@ case "$1" in
       fi
     done
     if [[ -z "$_cobenv_dir" ]]; then
-      echo "Error: No isCOBOL SDK found under /opt/veryant/isCOBOL_SDK*." >&2
-      unset _cobenv_candidates _cobenv_candidate _cobenv_dir
-      unset -f _cobenv_usage _cobenv_clear _cobenv_path_remove
+      echo "Error: No isCOBOL SDK found under $_cobenv_is_base/isCOBOL_SDK*." >&2
+      _cobenv_cleanup
       return 1
     fi
 
@@ -145,6 +159,11 @@ case "$1" in
       unset _cobenv_javac
     elif [[ -d "$HOME/_/java-sdk" ]]; then
       _cobenv_jdk_root="$HOME/_/java-sdk"
+    elif (( _cobenv_is_win )); then
+      _cobenv_jdk_candidate="$(cygpath -u 'D:\_\java-sdk' 2>/dev/null || echo '/d/_/java-sdk')"
+      if [[ -d "$_cobenv_jdk_candidate" ]]; then
+        _cobenv_jdk_root="$_cobenv_jdk_candidate"
+      fi
     fi
 
     if [[ -n "${fcHOME:-}" ]]; then
@@ -190,8 +209,7 @@ case "$1" in
     _cobenv_cobcrun="$(type -p cobcrun 2>/dev/null || true)"
     if [[ -z "$_cobenv_cobc" || -z "$_cobenv_cobcrun" ]]; then
       echo "Error: GnuCOBOL not found. Ensure 'cobc' and 'cobcrun' are on PATH." >&2
-      unset _cobenv_cobc _cobenv_cobcrun
-      unset -f _cobenv_usage _cobenv_clear _cobenv_path_remove
+      _cobenv_cleanup
       return 1
     fi
     unset _cobenv_cobc _cobenv_cobcrun
@@ -235,8 +253,7 @@ case "$1" in
     _cobenv_dir="/opt/rocketsoftware/VisualCOBOL"
     if [[ ! -x "$_cobenv_dir/bin/cob" || ! -x "$_cobenv_dir/bin/cobrun" ]]; then
       echo "Error: Visual COBOL not found under $_cobenv_dir." >&2
-      unset _cobenv_dir
-      unset -f _cobenv_usage _cobenv_clear _cobenv_path_remove
+      _cobenv_cleanup
       return 1
     fi
 
@@ -267,8 +284,7 @@ if [[ "$_cobenv_runtime" == "is" ]]; then
   fi
 fi
 
-unset _cobenv_candidates _cobenv_candidate _cobenv_dir _cobenv_javac _cobenv_jdk_root
-unset -f _cobenv_usage _cobenv_clear _cobenv_path_remove
+_cobenv_cleanup
 
 echo "cobolHOME set to $cobolHOME"
 if [[ -n "${JDKHOME:-}" ]]; then

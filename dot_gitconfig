@@ -1,0 +1,13 @@
+[core]
+	autocrlf = input
+	excludesfile = /home/marco/.gitignore_global
+[user]
+	name = marcobalini
+	email = marco.balini@europe.faircom.com
+[credential]
+	helper = store
+[filter "lfs"]
+	clean = git-lfs clean -- %f
+	smudge = git-lfs smudge -- %f
+	process = git-lfs filter-process
+	required = true

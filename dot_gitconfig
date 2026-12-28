@@ -12,4 +12,4 @@
 	process = git-lfs filter-process
 	required = true
 [alias]
-	wipe = !sh -c \"cd \\\"${GIT_PREFIX:-.}\\\" && git restore . && git clean -fd .\"
+        wipe = "!f() { cd \"${GIT_PREFIX:-.}\" && target=\"${1:-.}\" && git restore \"$target\" && git clean -fd \"$target\"; }; f"

@@ -1,0 +1,9 @@
+include(rtg)
+include(default-32-release)
+{% from "default" import base_dir with context %}
+{% if context != "build" %}
+
+[conf]
+user.fc:build_dir={{ base_dir }}/out/rtg-32-release/build
+user.fc:install_dir={{ base_dir }}/out/rtg-32-release/install
+{% endif %}

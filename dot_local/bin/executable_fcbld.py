@@ -115,7 +115,7 @@ def conan_profile_exists(name):
 
 
 def create_conan_default_profile(default_base):
-    """Create the default and default-32 Conan profiles if they don't exist yet."""
+    """Create the default Conan profiles (including -32 / -release variants) if they don't exist yet."""
     profiles_dir = Path.home() / ".conan2" / "profiles"
 
     def write_profile(name, content):
@@ -129,29 +129,46 @@ def create_conan_default_profile(default_base):
             compiler_name = get_windows_vs_profile()
             base_dir_str = str(default_base).replace("\\", "\\\\")
             profile_text = (
-                '{% set is_32bit = root_profile_name is string and root_profile_name.endswith("-32") and context != "build" %}\n'
+                '{% set parts = root_profile_name.lower().split("-") if root_profile_name is string else [] %}\n'
+                '{% set is_32bit = "32" in parts and context != "build" %}\n'
+                '{% set is_release = "release" in parts %}\n'
                 '{% set arch_dir = "32bit" if is_32bit else "64bit" %}\n'
+                '{% set build_type_dir = "Release" if is_release else "Debug" %}\n'
                 f'{{% set base_dir = "{base_dir_str}" %}}\n'
                 '{% set target_profile = base_dir + "\\\\conan-profiles\\\\profiles\\\\os\\\\windows\\\\" + arch_dir + '
-                f'"\\\\{compiler_name}\\\\Debug" %}}\n'
+                f'"\\\\{compiler_name}\\\\" + build_type_dir %}}\n'
                 '\ninclude({{ target_profile }})\n'
             )
         elif sys.platform == "darwin":
-            include_path = default_base / "conan-profiles" / "profiles" / "os" / "macos" / "osx14_00_arm64" / "Debug"
-            profile_text = f"include({include_path})\n"
+            base_dir_str = str(default_base)
+            profile_text = (
+                '{% set parts = root_profile_name.lower().split("-") if root_profile_name is string else [] %}\n'
+                '{% set build_type_dir = "Release" if "release" in parts else "Debug" %}\n'
+                f'{{% set base_dir = "{base_dir_str}" %}}\n'
+                '{% set target_profile = base_dir + "/conan-profiles/profiles/os/macos/osx14_00_arm64/" + build_type_dir %}\n'
+                '\ninclude({{ target_profile }})\n'
+            )
         else:
             base_dir_str = str(default_base)
             profile_text = (
-                '{% set is_32bit = root_profile_name is string and root_profile_name.endswith("-32") and context != "build" %}\n'
+                '{% set parts = root_profile_name.lower().split("-") if root_profile_name is string else [] %}\n'
+                '{% set is_32bit = "32" in parts and context != "build" %}\n'
+                '{% set is_release = "release" in parts %}\n'
                 '{% set arch_dir = "32bit" if is_32bit else "64bit" %}\n'
+                '{% set build_type_dir = "Release" if is_release else "Debug" %}\n'
                 f'{{% set base_dir = "{base_dir_str}" %}}\n'
-                '{% set target_profile = base_dir + "/conan-profiles/profiles/os/linux/" + arch_dir + "/Debug" %}\n'
+                '{% set target_profile = base_dir + "/conan-profiles/profiles/os/linux/" + arch_dir + "/" + build_type_dir %}\n'
                 '\ninclude({{ target_profile }})\n'
             )
         write_profile("default", profile_text)
 
-    if sys.platform != "darwin" and not conan_profile_exists("default-32"):
-        write_profile("default-32", "include(default)\n")
+    if not conan_profile_exists("default-release"):
+        write_profile("default-release", "include(default)\n")
+
+    if sys.platform != "darwin":
+        for name in ("default-32", "default-32-release"):
+            if not conan_profile_exists(name):
+                write_profile(name, "include(default)\n")
 
 
 def setup_environment(base):
@@ -462,8 +479,13 @@ def get_conan_opts(name, profile, args, base):
         "-c", f"user.fc:build_dir={effective_build_dir}",
         "-c", f"user.fc:install_dir={effective_install_dir}",
     ]
-    if args.bit32:
+    is_release = args.release or args.build_type.lower() == "release"
+    if args.bit32 and is_release:
+        opts = ["-pr:a=default-32-release"] + opts
+    elif args.bit32:
         opts = ["-pr:a=default-32"] + opts
+    elif is_release:
+        opts = ["-pr:a=default-release"] + opts
 
     if name == "kernel":
         opts.extend([
@@ -515,8 +537,8 @@ def main():
     check_cmake()
     import argparse
     usage_text = (
-        "%(prog)s [-b BASE_DIR] [--32] [--no-sync] [--no-build] [--msbuild] [--profile] PROFILE\n"
-        "       %(prog)s [-b BASE_DIR] [--32] [--no-sync] [--no-build] [--msbuild] -p PRODUCT [--oem OEM]\n"
+        "%(prog)s [-b BASE_DIR] [--32] [--release] [--no-sync] [--no-build] [--msbuild] [--profile] PROFILE\n"
+        "       %(prog)s [-b BASE_DIR] [--32] [--release] [--no-sync] [--no-build] [--msbuild] -p PRODUCT [--oem OEM]\n"
         "              [--unicode {0,1,2}] [--icu {42,78}] [--build-type BUILD_TYPE]\n"
         "              [--build-dir BUILD_DIR] [--install-dir INSTALL_DIR]"
     )
@@ -533,6 +555,7 @@ def main():
     general_group.add_argument("--no-build", "--skip-build", action="store_true", help="Skip running conan build (full compilation) after configure.")
     general_group.add_argument("--msbuild", action="store_true", help="Run msbuild on the generated solution after configure (Windows only).")
     general_group.add_argument("--32", dest="bit32", action="store_true", help="Build 32-bit target (uses '<profile>-32' or 'default-32'; host profile uses 32bit, build profile stays 64bit).")
+    general_group.add_argument("--release", action="store_true", help="Build Release target (uses '<profile>-release' or 'default-release'; selects Release OS profile dir).")
 
     profile_group = parser.add_argument_group("Profile mode")
     profile_group.add_argument("profile_name", nargs="?", default=None, metavar="PROFILE",
@@ -572,7 +595,9 @@ def main():
         if args.icu is None:
             args.icu = 78 if args.unicode == 2 else 42
         if args.build_type is None:
-            args.build_type = "Debug"
+            args.build_type = "Release" if args.release else "Debug"
+        elif args.release and args.build_type.lower() != "release":
+            parser.error(f"--release cannot be used together with --build-type {args.build_type}")
     else:
         # Profile mode
         if args.profile is None:
@@ -583,8 +608,12 @@ def main():
 
     profile = args.profile
 
-    if args.bit32 and profile is not None and not profile.endswith("-32"):
-        profile = f"{profile}-32"
+    if profile is not None:
+        parts = profile.lower().split("-")
+        if args.bit32 and "32" not in parts:
+            profile = f"{profile}-32"
+        if args.release and "release" not in parts:
+            profile = f"{profile}-release"
 
     base = args.base_dir.expanduser().resolve()
     create_conan_default_profile(base)

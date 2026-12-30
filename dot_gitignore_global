@@ -1,0 +1,3 @@
+# Global ignores
+.claude/
+.codegraph/
